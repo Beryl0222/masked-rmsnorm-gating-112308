@@ -14,3 +14,38 @@
 
 在 Python 3.11 环境执行 `python -m pip install -r requirements.txt` 安装数值依赖。
 `python -m unittest discover -s tests -v` 读取 `data/exchange.json` 并核对资料结构与关键输入关系。
+
+## 融合算子入口（`met_encoder` 包）
+
+实现位于 `met_encoder/`，仅依赖 numpy，全部在 float64 下逐位确定：
+
+- `spec.load_spec`：读通道清单与数值约定；`delivery` 维护逐行分片到齐状态，
+  未到齐通道没有有效状态，已到齐分片内 `valid=false` 为缺测；
+- `forward.fused_forward`：跨计算块共享格点 RMS（有效连续量才进分母，物理零
+  保留为有效），再做逐通道缩放与连续 sigmoid 门控；中间量只保留块内紧凑表与
+  每行一个 `inv_rms` 标量，不构造整批展开掩膜、不保存无界前向中间量；
+- `quant.plan_group / encode_group / decode_group`：2 的整数次幂比例
+  （2^-16..2^8，全零组取最小比例）、最近偶数舍入、越界或超组误差上限的通道
+  强制进浮点保留槽（整数位写 0，旁表存真实值）、缺测写哨兵 -128，并给出同型
+  有符号 int8 / 二补码 uint8 字节；
+- `package.build_revision`：按 `group_priority` 在包内共享 `slot_budgets`
+  槽额，额度不足明确拒交该组并让后续合格组替代；同组跨请求共享逐字节一致的
+  编码与旁表；回执携带有效支持签名与前向路径摘要；
+- `training.train_step`：合并同次调用的多个稀疏种子，只对连续 RMSNorm/门控
+  路径求导（解析梯度与有限差分一致），部署端饱和与舍入不产生训练梯度；
+- `io`：字节、旁表（浮点以 hex 无损保存）与回执落盘，供外部互操作读取。
+
+命令行入口：
+
+```bash
+# 新批次：融合前向 + 全部设备余量下的整数组包（被拒组会在回执中说明原因）
+python -m met_encoder batch data/exchange.json --out out/
+# 训练侧：全精度前向与 VJP，回传原输入/可学缩放/门控参数的梯度
+python -m met_encoder train data/exchange.json
+# 缺片补齐：同一设备包追加修订，字节与槽表在同包内一起生效，旧回执仍可读
+python -m met_encoder complete data/exchange.json --out out/
+```
+
+缺片补齐后统计量、比例与保留槽全部重算；消费者读取时可用本批次有效支持集合
+校验回执（`DevicePackage.read(..., expected_support=...)`），支持不匹配即拒读。
+
